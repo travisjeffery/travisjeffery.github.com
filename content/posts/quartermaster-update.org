@@ -1,6 +1,6 @@
 #+TITLE: Quartermaster: autonomy dials, worker roles, and speed
 #+DATE: 2026-11-29
-#+DRAFT: true
+#+DRAFT: false
 #+TAGS[]: ai tools
 #+CATEGORIES[]: tech
 
