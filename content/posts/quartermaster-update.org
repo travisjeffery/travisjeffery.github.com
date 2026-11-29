@@ -1,0 +1,219 @@
+#+TITLE: Quartermaster: autonomy dials, worker roles, and making it fast
+#+DATE: 2026-11-29
+#+DRAFT: true
+#+TAGS[]: ai tools
+#+CATEGORIES[]: tech
+
+Two months ago I wrote about [[/coordinating-many-agents-with-quartermaster/][Quartermaster]], the [[https://herdr.dev][Herdr]] plugin and CLI I built to run many coding agents in parallel from one conversation. That post landed around ~v0.5.1~. It solved the first bottleneck: starting isolated workers on their own branches and letting a background ticker watch checks, reviews and merges.
+
+Running it every day exposed four more.
+
+First, I became the approval bottleneck. Answering the same safe questions over and over (merge this approved green PR, move to step two once step one verified, run an additive preview) pulled me back into every thread. Giving an agent a blank check wasn't an option either.
+
+Second, not every task is "open a worktree and write a PR." Reviews, investigations, design planning, post-merge rollouts and optimization loops each want a different shape and different guardrails.
+
+Third, running many agents at once hits provider quotas fast, and some loops fit headless execution better than a terminal pane.
+
+Fourth, a tool written for my own machine carried too many of my own assumptions, and it spawned too many subprocesses on every tick.
+
+Over 125 commits since ~v0.5.1~ (through ~v0.7.0~ and the performance work now on ~main~ ahead of ~v0.8.0~), Quartermaster changed to address all four.
+
+** A 0-9 autonomy dial instead of all-or-nothing
+
+My first attempt at less babysitting was binary: label a bead ~autonomous~ or leave it supervised. That breaks down fast. Letting a worker push to its own branch is nothing like letting it merge to ~main~, deploy to dev, apply changes in production, or delete a stateful resource.
+
+Quartermaster now uses a 0-9 autonomy dial. Every bead has an effective level: the global ~[autonomy] level~ (default 4), or a per-bead ~autonomy:N~ label. Every step has an impact class based on where its effect lands. If the step's class is at or below the bead's level, the worker proceeds on its own recommendation and leaves an ~AUTO:~ audit note. Anything above it stops at ~needs_me~.
+
+| Class | Where the effect lands                                                                                           |
+|-------+------------------------------------------------------------------------------------------------------------------|
+|     0 | Nowhere: read-only                                                                                               |
+|     1 | The worker's own worktree and scratch space                                                                      |
+|     2 | Its own branch and PR: pushing, replies, choices that only shape its PR                                          |
+|     3 | Local machine and bead state: dispatching, resuming, closing on strong evidence, creating beads                  |
+|     4 | Main: merging its own reviewed, green PR. Spending up to $500 (one-time or monthly)                              |
+|     5 | Internal messages, and configured ~[autonomy] dev~ targets (when ~prod~ is set and doesn't match)                |
+|     6 | Other non-production infrastructure that passes ~gate plan~                                                      |
+|     7 | Production, additive or in place, passing ~gate plan~ with rollback noted. Spending over $500, or unestimated    |
+|     8 | A production delete or replace, any stateful replace, unreviewed merges, secrets, external messages, PR approval |
+|     9 | Widespread or irreversible actions, classifier denials, loosening hooks, raising its own level, unknown impact   |
+
+A step takes the highest class among its effects, including what it triggers. A comment that kicks off an infrastructure apply takes the apply's class, and a repo whose ~main~ deploys on merge can override its ~merge_class~.
+
+Standing levels cap at ~max~ (default 7). Levels 8 and 9 only exist as time-boxed leases (~quartermaster autonomy level 8 <bead> --for 4h~), and the ticker reverts them when they expire. Only a local worker holding a level-9 lease launches with its agent's bypass flags (like ~--dangerously-skip-permissions~). Crossing level 9 triggers a clean idle relaunch, and the coordinator never gets bypass flags. ~quartermaster autonomy off~ drops every bead to level 2 at once.
+
+*** Rolling budgets and circuit breakers
+
+A level alone doesn't bound a worker that gets stuck retrying. ~[autonomy.budget]~ caps what can happen per rolling hour: by default 30 ~AUTO:~ steps per bead, 3 class-6+ applies per bead, and 5 coordinator dispatches across all beads.
+
+Before any class-3+ step, a worker calls ~quartermaster autonomy check <bead> --action ...~. Three failed checks in a row, or repeating the same ~AUTO:~ step three times running, trip the circuit breaker. The bead clamps down to level 2 and drops a notice in the inbox until I explicitly reset its level. Every check, ~AUTO:~ step, prompt answer, level change, lease expiry and breaker trip goes into an append-only ~journal.jsonl~.
+
+*** Structured decision cards and one-tap phone approvals
+
+When a worker does need me, free-form notes make it slow to answer. Workers now write structured ~QUESTION:~ / ~OPTIONS:~ / ~CLASS:~ notes, or call a built-in ~ask_user~ tool backed by ~quartermaster card ask~ (with a companion ~report_milestone~ tool for rollout checkpoints). Each card carries numbered options, a recommendation, an impact class, and optional evidence like PR links, cost estimates, or IaC preview counts.
+
+Those questions show up in three places: the coordinator, the interactive board's Needs You Decision Queue (~Q~, where pressing ~1~ through ~9~ answers right away), and, if you opt into ~[tap]~, your phone over Tailscale.
+
+With ~[tap]~ enabled, the ticker serves a small HTTP listener bound strictly to this machine's Tailscale IPv4 address (never ~0.0.0.0~). Every route enforces the same fail-closed check before reading any state: tailnet source IP, ~tailscale whois~ lookup, and explicit membership in ~[tap] devices~. Even the host machine itself gets a ~403~, so a worker that reads a link out of the inbox cannot tap its own approval.
+
+Option links are HMAC-signed, expire in 15 minutes, and carry a one-use nonce. Following a link never approves on ~GET~, so a chat client's link preview can't release a command. Instead, it opens a confirmation page that re-reads the worker's live prompt or bead question by hash, shows the exact command lines, and answers on ~POST~ only if the hash still matches. The same listener also serves a mobile-first Tailnet Web Inbox at ~/inbox~ (inline HTML and CSS, zero external assets) listing live approval prompts, active vs. parked ~needs_me~ cards, pending execution plans, and ready-to-merge PRs, alongside a cursor-based ~GET /events~ notification feed.
+
+*** Putting teeth behind the dial: the durable plan executor
+
+By itself, the dial is advisory: a worker still holds its own ~gh~ and cloud credentials. To enforce boundaries on merges and infrastructure applies, Quartermaster adds an execution plan IR (~quartermaster plan check~ and ~resume~), a durable executor daemon, and ~PATH~ shims for ~gh~, ~pulumi~ and ~tofu~.
+
+When the executor is running, local workers get the shim directory first on ~PATH~:
+
+- *Merges.* ~gh pr merge~ (and ~gh api -X PUT .../pulls/N/merge~) lowers to a checked ~github.pr.merge~ or ~github.pr.automerge~ step. The executor refuses ~--admin~ outright, reads GitHub directly to check independent current-head approval, zero unresolved threads (including outdated ones) and green checks, and refuses ~--auto~ on base branches that don't require an approving review (where GitHub would merge immediately). Recognized merge mutations fail closed if the executor isn't reachable.
+- *Infrastructure applies.* ~pulumi up~ and ~tofu apply~ lower to ~iac.apply~ against the worktree's committed ~HEAD~ (refusing uncommitted changes). The executor runs a fresh preview in an isolated clean checkout, passes the machine-readable JSON through ~quartermaster gate plan~, and refuses any delete, replace, unknown operation, or count mismatch against ~QUARTERMASTER_EXPECT~. Only the exact saved plan from that preview is applied.
+
+Any plan whose class exceeds the bead's level, or any unrecognized flag (which lowers to ~opaque~, class 9), stops and prints its SHA-256 digest. Approving it via ~quartermaster plan resume <digest>~ or the confirm page in ~/inbox~ runs that exact checked plan.
+
+*** Independent read-only verification on close
+
+A pull request gets CI and a human reviewer. Two kinds of beads have neither: a bead with post-merge steps (~rolling-out~ or noted workflow runs) and a bead with no PR at all (an audit or investigation). Left alone, the worker that did the work is also the one declaring it done.
+
+Now the coordinator puts two to four checkable criteria under ~## Acceptance~ when creating a bead, and workers close through ~quartermaster close~ instead of ~bd close~. For in-scope beads, ~quartermaster close~ spawns a separate headless verifier agent in a fresh context. It gets the bead's description, acceptance criteria and pointers to evidence (PRs, run URLs, ~RAN:~ outputs), never the worker's own notes or close reason, since those are the claim being checked.
+
+By default (~[verifier] mode = "strict"~), the verifier is strictly read-only: ~claude -p~ (or ~agy~ in a read-only OS namespace sandbox, or a filesystem-only ~pi~ backend) restricted to local files, ~git~, ~gh~, ~bd~ with ~BD_READONLY=1~, and ~kubectl get~ and ~describe~. For live deployments, an opt-in ~mode = "live-readonly"~ opens narrowly validated read-only CLI patterns, ~GET~ and ~HEAD~ HTTP checks, and explicit read-only MCP tools while failing closed on file writes, mutating verbs and credential paths. Policy blocks are tagged separately from real evidence failures.
+
+The verdict lands in ~journal.jsonl~, which ~close~ trusts over bead notes (a worker can't forge a pass with ~bd note~). A pass closes the bead and drops ~rolling-out~. A fail prints the failing criteria so the worker can fix them. Two consecutive fails (~max_rounds = 2~) stop the loop and send both sides' evidence to ~needs_me~.
+
+** Beyond plain coding threads
+
+In ~v0.5.1~, every worker had the same shape: fetch git, make a branch, open a worktree, write code, open a PR. That wastes worktrees and sends the wrong brief whenever the task isn't writing code.
+
+*** Worker roles
+
+Quartermaster now ships five built-in worker roles and lets you define custom ones under ~[roles.<name>]~ with per-role ~agent~, ~model~, ~thinking~, ~args~, ~exclude_tools~ (on ~pi~), ~brief~ and custom instructions:
+
+| Role           | Default worktree | What it does                                                                       |
+|----------------+------------------+------------------------------------------------------------------------------------|
+| ~implementer~  | ~true~           | Standard coding worker: branch, worktree, PR and checks                            |
+| ~reviewer~     | ~false~          | Skeptical diff/acceptance reviewer; records structured verdicts, no PR boilerplate |
+| ~investigator~ | ~false~          | Strictly read-only triage and root-cause analysis                                  |
+| ~rollout~      | ~false~          | Post-merge deploy tracking, ~gate plan~ checks and live verification               |
+| ~autoresearch~ | ~true~           | Constraint-gated optimization loop on ~pi~ with immutable harness guards           |
+
+Non-coding roles run with ~worktree = false~ inside an isolated ~<state>/roles/<bead>~ directory (mode ~0700~). Dispatch skips ~git fetch~ and branches completely, so a reviewer or investigator never dirties the main checkout and can inspect a repo that isn't even cloned locally.
+
+*** Bounded pre-PR review ping-pong
+
+Label an implementer bead ~review:required~, and when the worker settles on a clean commit (before opening a PR, or on a new PR head), the ticker spawns a worktree-free ~role:reviewer~ sibling bead pinned to that exact 40-character commit SHA. If the diff touches paths matching ~[review] security_paths~ (such as ~**/auth/**~, ~**/iam/**~, ~**/.github/workflows/**~ or ~**/migrations/**~) and a ~security-review~ role is configured, Quartermaster routes to that role instead.
+
+The reviewer inspects the diff against the bead's acceptance criteria and submits a structured verdict:
+
+#+begin_src sh
+quartermaster review verdict task-42 \
+  --head <40-char-sha> \
+  --verdict cannot_merge \
+  --summary "Map race and missing Retry-After header" \
+  --finding "middleware/limit.go:42: unsynchronized map write under concurrent traffic"
+#+end_src
+
+A ~cannot_merge~ verdict requires at least one concrete ~--finding~ (optional polish goes under ~--later~) and routes the blockers straight back to the implementer via ~quartermaster tell~. Head SHAs are deduplicated so the same failing commit can't loop, rounds cap at ~max_rounds~ (default 2) before escalating to ~needs_me~, and ~can_merge~ automatically closes and cleans up the spawned reviewer bead.
+
+*** Multi-model planning councils
+
+For high-stakes or ambiguous changes, ~quartermaster council start <bead> --panel default~ fans out two or more read-only planning roles in parallel with zero cross-talk:
+
+#+begin_example
+target bead
+  ├── planner-a ──┐
+  ├── planner-b ──┼──> ticker fan-in (anonymized Plan A, Plan B, ...) ──> blind Chair
+  └── planner-c ──┘                                                           │
+                                                                              v
+                                                        synthesis.md + Attribution Table
+                                                        + target note + helper cleanup
+#+end_example
+
+Panelists inspect the repo read-only and submit via stdin (~quartermaster council submit <bead> --member <role> --file -~), so roles with ~exclude_tools = ["edit", "write"]~ still work cleanly. Once everyone submits (or ~min_quorum~ is met at the timeout), the ticker shuffles and strips authorship from every plan into ~Plan A~, ~Plan B~, and so on, then spawns a blind Chair role to fact-check code and file claims against the live repository and synthesize one canonical plan and file-disjoint bead DAG. Quartermaster appends an attribution table only after synthesis lands, and cleans up all helper beads automatically.
+
+*** Shift handoffs, resource locks, chained rollouts and watches
+
+Four smaller primitives round out long-running work:
+
+- *Clean-context shift handoffs (~quartermaster shift~).* ~quartermaster resume~ continues the old transcript; after several review rounds or a long debugging session, that transcript is mostly stale context. ~quartermaster shift <bead>~ replaces an at-rest worker with a fresh session in the exact same worktree or role directory without touching git state. It writes a durable JSON handoff artifact (~<state>/handoffs/<bead>.json~) with branch, ~HEAD~ SHA, dirty paths, open PR and review findings, milestones, acceptance criteria, ~--reason~ and ~--next~, and injects a compact summary into the incoming worker's brief.
+- *Shared-resource mutexes (~lock:<name>~).* When two independent beads need the same live resource (a staging cluster, a test database, a benchmark machine), ~blocks~ edges force an artificial order. Labeling both ~lock:staging-cluster~ serializes them instead. Any ~in_progress~ bead carrying that label holds the lock, causing manual ~dispatch~ to fail closed and holding back automatic ticker dispatches until the holder finishes, at which point waiting beads wake automatically.
+- *Auto-chained rollouts (~quartermaster rollout~).* Passing ~--rollout-target dev~ at dispatch time (or running ~quartermaster rollout chain~) attaches a dependent worktree-free ~role:rollout~ sibling bead. Because it is a sibling rather than a child, the implementer bead closes cleanly once its PR merges. On the next tick, the ticker sees the blocker clear and auto-dispatches the rollout worker if the target's class passes the dial (Class 5 for ~[autonomy] dev~, Class 6 for other non-prod, Class 7 for prod), or drops an ~unblocked~ event into the inbox if it sits above the dial.
+- *Declarative watches (~quartermaster watch~).* Attach read-only external conditions (~gh-release~, ~gh-pr~, ~gh-run~, ~http~ with status, body or JSON assertions, and fail-closed opt-in ~cmd~) to any bead with ~--every~, ~--expires~ and ~--on-trigger inbox|wake~. Watches run with bounded concurrency, fire once edge-triggered, retire automatically when their bead closes, and wake idle workers only when safe.
+
+** More agents, pi, and constraint-gated autoresearch
+
+Quartermaster started with Claude Code and Codex. It now supports five agent CLIs: ~claude~, ~codex~, [[https://github.com/earendil-works/pi][pi]], Muse Code (~muse~) and Antigravity (~agy~). Muse launches with ~--disable-sandbox~ and ~:auto-review~ by default so ~bd~ and ~gh~ remain reachable; ~agy~ pins ~--mode auto~ so a saved interactive mode doesn't silently turn workers into planners.
+
+The deepest integration is with ~pi~, because it is scriptable through extensions and persists every conversation as an append-only JSONL file. Quartermaster embeds its own ~pi~ extension (~pi/quartermaster.ts~) and builds four things on top of it:
+
+- *Control socket and durable sessions.* Local ~pi~ workers run with ~--session-id <bead>~ and listen on ~--quartermaster-control~. Follow-up prompts queue over the socket behind a running turn instead of being typed into the terminal, and guarded commands matching ~[agents.pi] ask~ pause for ~quartermaster answer~ (or a phone tap) instead of blindly blocking. Session state and wake checks read the JSONL file directly rather than scraping the pane.
+- *Virtual-model quota failover.* By default, ~pi~ workers run ~quartermaster/worker-auto~ and the coordinator runs ~quartermaster/coordinator-auto~, virtual models backed by an ordered physical-model chain across providers with per-model ~:thinking~ overrides. The ticker refreshes a normalized ~quota.json~ every minute. When a provider's headroom drops to or below ~router_threshold~ (default 20%), or hits rate-limit or expired-auth errors, new turns step to the next healthy provider in the chain and hold off until headroom recovers to ~router_recover~ (30%) or the cooldown clears, keeping tool follow-ups sticky within a turn. Edits to ~config.toml~ live-reload on the next minute tick (~quartermaster router status~, ~set~ or ~sync~) with no restart.
+- *Native headless ~pi-rpc~ workers.* For local headless execution without a Herdr pane or PTY, ~dispatch <bead> --backend pi-rpc --agent pi~ runs ~pi --mode rpc~ under a persistent local supervisor. Pressing ~Enter~ or ~V~ on a native row in the interactive board (or running ~quartermaster rpc view <bead>~) opens a read-only conversation viewer inside the board pane.
+- *Headless inbox runner (~[inbox_runner]~).* An opt-in single-flight runner executes one ephemeral coordinator turn (~pi --no-approve --print --no-session~, or the equivalent for other agents) for allowlisted routine inbox events (~merged~, ~closed~, ~unblocked~, ~ready_for_review~, ~checks_failing~, ~likely_stale~) while the interactive coordinator is idle or closed. It never types into the live TUI (and interactive ~pi~ coordinators also get a draft-safe inbox channel that never clobbers typed input). Approval prompts, ~RUN:~ commands and ~CRITICAL:~ questions stay strictly human-gated.
+
+*** Constraint-gated ~role:autoresearch~
+
+I wrote earlier about [[/pi-autoresearch-took-our-pulumi-preview-from-minutes-to-seconds/][using pi-autoresearch]] ([[https://github.com/davebcn87/pi-autoresearch][davebcn87/pi-autoresearch]]) to iterate on a benchmark until a number moves. Running that loop unattended inside Quartermaster has a specific failure mode: Goodharting the metric, editing the harness, blowing past a budget, or accidentally pushing ~.auto/~ scratch files into a PR.
+
+~role:autoresearch~ wraps ~pi-autoresearch~ with fail-closed boundaries before and during the run:
+
+#+begin_src sh
+quartermaster dispatch task-50 --role autoresearch \
+  --max-iterations 30 --spend 20 \
+  --harness-dir ./campaign-harness \
+  --freeze merge_policy_test.go
+#+end_src
+
+Dispatch fails closed unless ~[autoresearch] extension_path~ points to a pinned local file (floating ~npm:~, ~git:~ or URL specs are rejected, and ~extension_sha256~ pins the exact file), ~--max-iterations~ sits within ~max_iterations_cap~ (default 100), the ~--spend~ bound passes the bead's autonomy dial, and ~lock:bench-cpu~ is free so two benchmarks never contend for the same machine.
+
+Quartermaster stages ~.auto/~ and records SHA-256 digests of ~measure.sh~, ~checks.sh~, ~config.json~, hooks and every ~--freeze~ file in a mode-~0600~ manifest outside the repo (~<state>/autoresearch/<bead>/manifest.json~). Inside ~pi~, ~pi/autoresearch.ts~ enforces the boundary at runtime: it blocks ~edit~ and ~write~ to the harness, manifest, extension and frozen paths, rejects explicit ~run_experiment~ command overrides, re-verifies every SHA-256 digest before every experiment run, enforces cumulative iteration caps across restarts, and skips ~bd prime~ re-injection on compaction so ~pi-autoresearch~'s deterministic compaction stays lean.
+
+While ~autoresearch:running~ is set, automatic ~review:required~ triggers stay suppressed so a reviewer isn't summoned mid-campaign. Once the campaign finishes, the extension, the ~gh~ shim, ~quartermaster review request~ and ~quartermaster close~ all refuse to push, open a PR, or close if any ~.auto/~ or ~autoresearch.*~ artifacts remain in the branch diff or tree.
+
+** Usable outside my setup, and much faster
+
+*** v0.7.0: stripping out personal assumptions
+
+In the first post I wrote: "It's built for how I work. If your setup is different, the ideas probably carry over better than the code." ~v0.7.0~ stripped out most of those assumptions:
+
+- *Cross-platform macOS and Linux support.* Native helpers on both platforms (~open~ vs ~xdg-open~, ~pbcopy~ vs ~wl-copy~, ~xclip~ or ~xsel~, ~osascript~ vs ~notify-send~, ~launchd~ user agents vs ~systemd --user~ timers for ~digest install~ and ~executor install~), shipping ~CGO_ENABLED=0~ release binaries for ~darwin~ and ~linux~ on ~amd64~ and ~arm64~.
+- *No hardcoded identity.* ~operator~ defaults to ~"human"~ in audit notes and ~--by~ checks, and ~branch_prefix~ defaults to your OS username (falling back to ~qm/~).
+- *Optional GitHub and opt-in Linear.* Linear is now strictly opt-in (~tracker = "none"~ by default, ~tracker = "linear"~ when you want it), so non-Linear repositories never get false-positive ticket matches. GitHub is optional too (~forge = "github" | "auto" | "none"~ plus ~gh_seconds = 0~), letting GitLab, Bitbucket, Gerrit and local-only repositories run cleanly without ~gh~. Tailscale is only needed if you turn ~[tap]~ on.
+- *Guided setup and a shorter README.* ~quartermaster configure~ auto-detects your repo, ~branch_prefix~, installed agent CLI, ~forge~ and ~tracker~, writes a starter ~config.toml~ (never overwriting an existing one), links ~quartermaster~ and ~qm~, and installs the Herdr sidebar view. Five lines by hand are enough to start:
+
+#+begin_src toml
+repo = "~/src/myproject"
+branch_prefix = "alice/"
+worker_agent = "claude"
+forge = "auto"      # "github" | "auto" | "none"
+tracker = "none"    # "none" (default) | "linear"
+#+end_src
+
+The README also shrank to a two-page overview (about 160 lines) with a coordinator demo recording and a one-page quickstart, moving reference guides into ~docs/~.
+
+*** Toward v0.8.0: dropping the subprocesses
+
+Because Quartermaster started as glue over ~bd~, ~herdr~, ~gh~ and ~tailscale~, every ~quartermaster context~, board paint and ticker pass spawned dozens of short-lived processes. Two zero-dependency changes just landed on ~main~ ahead of ~v0.8.0~, keeping ~go.mod~ at three direct dependencies and ~CGO_ENABLED=0~ cross-builds intact:
+
+- *Local reads without subprocesses.* ~bd~ stays the sole writer so Beads keeps exclusive ownership of schema, locking and hooks, while local reads stop spawning CLIs. In embedded Dolt mode, Quartermaster caches read-only ~bd list~ and ~bd ready~ snapshots under ~<state>/beads-cache/~ keyed by ~.beads/last-touched~, ~.beads/metadata.json~ and the embedded Dolt ~noms/manifest~ root hash, invalidating immediately on any write. When Beads runs in ~dolt_mode = "server"~, Quartermaster speaks read-only MySQL protocol 41 directly in pure Go with zero new dependencies. Local Herdr calls (lists, sidebar updates, prompts, notifications) go straight over ~herdr.sock~ via JSON-RPC, and Tailscale ~whois~ and IP lookups talk directly to ~tailscaled.sock~, falling back to the CLIs whenever a socket is absent or a remote ~--machine~ is used.
+- *Direct HTTP/2 GitHub polling.* Read-only GitHub passes (~Mine~, open PR details, merge gates, Actions runs) moved off per-repo and per-PR ~gh~ spawns onto a zero-dependency Go ~net/http~ HTTP/2 GraphQL and REST client. It uses conditional ~ETag~ and ~If-None-Match~ (~304 Not Modified~) caching, batches open-PR GraphQL queries (reading ~author.__typename~ inline instead of paginating REST reviews to spot bots), deduplicates shared Actions runs per pass, and backs off failed runs exponentially (~2m → 4m → 8m → 15m~). Mutating ~gh pr merge~ calls stay behind the fail-closed shim and executor.
+
+| Path                                               | Before | After      |
+|----------------------------------------------------+--------+------------|
+| ~quartermaster context --compact~ (warm cache hit) | 5.7s   | 60ms       |
+| ~quartermaster context~ (full, warm cache hit)     | 5.3s   | 216ms      |
+| GitHub polling pass (16 repos, 43 open PRs)        | >60s   | 4.1 to 4.6s |
+
+The warm ~context~ output is byte-for-byte identical, and the 16-repo GitHub pass uses about 12 GraphQL points per cycle. A couple more optimization passes (cutting test-suite wall time and redundant local state rewrites) are wrapping up before ~v0.8.0~ is tagged.
+
+** What stayed the same
+
+Underneath all of that, the core design didn't move. Beads is still the only task record. Herdr is still the terminal. Automated messages still announce that they aren't from me and approve nothing. The pieces still communicate through beads and files rather than tight coupling, so restarting an agent, the ticker or the terminal loses nothing.
+
+Quartermaster is on GitHub at [[https://github.com/travisjeffery/herdr-quartermaster][travisjeffery/herdr-quartermaster]]. Getting started on macOS or Linux takes four commands:
+
+#+begin_src sh
+herdr plugin install travisjeffery/herdr-quartermaster --ref v0.7.0
+cd /path/to/your/repo && bd init && bd config set status.custom needs_me
+quartermaster configure
+quartermaster coordinator
+#+end_src
+
+The [[https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/quickstart.md][quickstart]] covers minimal and non-GitHub setups, and [[https://github.com/travisjeffery/herdr-quartermaster/blob/main/docs/how-it-works.md][how it works]] walks through the full loop in detail.
