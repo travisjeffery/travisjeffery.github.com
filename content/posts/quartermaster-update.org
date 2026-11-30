@@ -29,7 +29,7 @@ Levels 8 and 9 only exist as time-boxed leases (like ~--for 4h~), and the ticker
 
 *** Answering from a phone
 
-When a worker does need me, free-form notes were slow to read and answer. Now it writes a structured question with numbered options, a recommendation and a class. I can answer in the coordinator, in the board's decision queue (~1~ through ~9~), or on my phone over Tailscale.
+When a worker does need me, free-form notes were slow to read and answer. Now it writes a structured question with numbered options, a recommendation and a class. Everything between my machines already runs over Tailscale, so I can answer in the coordinator, in the board's decision queue (~1~ through ~9~), or right from my phone.
 
 With ~[tap]~ enabled, the ticker serves signed one-use links and a small mobile inbox at ~/inbox~, bound only to my Tailscale address and checked against ~tailscale whois~. Even the host machine gets a ~403~, so a worker can't tap its own link. Following a link shows the live command or question and asks for a button press; a chat preview can't approve anything on ~GET~.
 
