@@ -1,14 +1,14 @@
 #+TITLE: From AI security scans to verified findings
-#+DATE: 2026-11-26
+#+DATE: 2026-11-30
 #+DRAFT: true
 #+TAGS[]: ai security
 #+CATEGORIES[]: tech
 
-Over the past few months at work, we tested Cisco's Antares, Z.ai's GLM-5.3 over Fireworks, Claude Code with Cloudflare's security-audit skill, and OpenAI's Codex Security. We now run scans with Vercel Labs' Deepsec.
+At work, we treat every scanner finding as an unverified claim. Before an engineer sees a ticket, a separate verification pipeline clusters the findings, checks the code, and reproduces the bugs.
 
-Any scanner that gets a shell runs in a locked-down microVM, with API keys, egress logging, and spend caps enforced outside the guest.
+Over the past few months, we tested Cisco's Antares, Z.ai's GLM-5.3 over Fireworks, Claude Code with Cloudflare's security-audit skill, and OpenAI's Codex Security. We now run scans with Vercel Labs' Deepsec.
 
-We treat every scanner finding as an unverified claim. Turning claims into bugs worth fixing takes a separate verification pipeline that clusters findings, checks the code, and reproduces them before an engineer sees a ticket.
+Any scanner that gets a shell runs in a locked-down microVM. API keys, egress logging, and spend caps stay outside the guest.
 
 ** How we got here
 
@@ -61,11 +61,11 @@ We structured the VM boundary around Anthropic's Cyber Verification Program (CVP
 
 *** ChatGPT / Codex Security: normalizing around Candidate v1
 
-At the same time, we wanted vendor scanner output, including OpenAI's Codex Security diff scans, in the same workflow instead of maintaining one triage queue per tool.
+We wanted vendor scanner output, including OpenAI's Codex Security diff scans, in the same workflow instead of maintaining one triage queue per tool.
 
 Codex Security exported findings as a CSV from its UI rather than a documented REST API, and each row carried file paths and a prose summary without line numbers or CWEs. We defined one record format for all scanners: *Candidate v1*.
 
-Every scanner adapter (GLM, Claude's audit skill, Codex Security, and Deepsec) emits Candidate v1 JSONL. Each record carries the scanner provenance, exact repository and commit SHA, claimed severity, optional CWE and confidence, repository-relative locations, narrative fields, and attributed cost. Evidence excerpts and line ranges are optional so path-only exports fit cleanly; when an excerpt is present, the schema requires its SHA-256 digest to match. For Codex Security, the importer keys every row on the vendor's native finding ID so re-imports stay stable, and infers a coarse weakness family from the title and summary.
+Every scanner adapter (GLM, Claude's audit skill, Codex Security, and Deepsec) emits Candidate v1 JSONL. Each record says which scanner produced it and records the exact repository and commit SHA, claimed severity, repository-relative locations, narrative fields, and attributed cost. CWE and confidence are optional. Evidence excerpts and line ranges are optional too so path-only exports fit cleanly; when an excerpt is present, the schema requires its SHA-256 digest to match. For Codex Security, the importer keys every row on the vendor's native finding ID so re-imports stay stable, and infers a coarse weakness family from the title and summary.
 
 ** Now: Deepsec inside a locked-down microVM
 
@@ -115,7 +115,7 @@ Ephemeral nested-virt EC2 runner (m8i / m7i)
 
 Running ~smolvm~ on a real CI runner surfaced two containment bugs that local assumptions missed.
 
-First, ~smolvm~ 1.34's ~--outbound-localhost-only~ flag restricted traffic to ~127.0.0.0/8~ *inside the guest*, cutting off the host gateway entirely (masked at first by a bad preflight check). Switching to ~--allow-cidr 100.96.0.1/32~ gave the guest a route only to the gateway, which maps to host loopback, paired with ~--dns 192.0.2.1~ (RFC 5737 TEST-NET-1) so guest DNS queries cannot exfiltrate data through the host resolver.
+First, ~smolvm~ 1.34's ~--outbound-localhost-only~ flag allowed traffic only to ~127.0.0.0/8~ *inside the guest*. That cut off the host gateway entirely, and a bad preflight check hid the problem at first. We switched to ~--allow-cidr 100.96.0.1/32~, which allows only the gateway route mapped to host loopback, and set ~--dns 192.0.2.1~ (RFC 5737 TEST-NET-1) so guest DNS queries cannot leak data through the host resolver.
 
 Second, mapping the gateway to host ~127.0.0.1~ exposes every listener on host loopback. Our very first EC2 preflight caught five of them: ~sshd~, ~rpcbind~, ~chronyd~, and the runner agent's own local OpenTelemetry collector and cache proxy. The runner needs those last two while the job runs, and allowlisting them would hand the guest write paths out of the VM.
 
@@ -125,7 +125,7 @@ To close that gap, ~isolate-host.sh~ runs as root before any VM starts:
 2. *Run VMs as an unprivileged user.* It creates a no-login, no-sudo ~scanvm~ system account and adds it to ~/dev/kvm~'s owning group (a filesystem ACL set at startup disappeared minutes later on EC2).
 3. *Firewall loopback by UID.* Because ~smolvm~ opens host-side connections as the user running it, a per-UID ~iptables~ and ~ip6tables~ ~OUTPUT~ chain on ~lo~ lets ~scanvm~ open new TCP connections only to ~127.0.0.1~ on the preflight canary port and the broker port. Everything else resets, and IPv6 loopback is refused outright, leaving the runner agent's own traffic untouched.
 
-The collector stays as the runner user and crosses into ~scanvm~ through ~sudo runuser~ with an empty environment. The scan VM receives two read-only mounts (the target snapshot and a host-generated profile) and no writable host mount at all. Target config files, ~.env~, hooks, MCP definitions, and ~AGENTS.md~ are never copied into the snapshot. We cap the guest disk, CPU, and memory explicitly, and keep the image trimmed under ~smolvm~'s 8 GiB archive limit.
+The collector stays as the runner user and crosses into ~scanvm~ through ~sudo runuser~ with an empty environment. A reviewed publish workflow builds the guest image and pushes it to ECR; scan workflows pull it by immutable digest rather than rebuilding on every run. The scan VM receives two read-only mounts (the target snapshot and a host-generated profile) and no writable host mount at all. Target config files, ~.env~, hooks, MCP definitions, and ~AGENTS.md~ are never copied into the snapshot. We cap the guest disk, CPU, and memory explicitly, and keep the image trimmed under ~smolvm~'s 8 GiB archive limit.
 
 *** In-process host TLS broker
 
@@ -133,7 +133,7 @@ Direct Anthropic API routes require HTTPS. We keep certificate checks enabled an
 
 The collector runs an in-process TLS broker on host loopback using a per-trial certificate valid for the literal gateway IP. Only the public certificate enters the guest via ~NODE_EXTRA_CA_CERTS~. The guest receives a fixed placeholder key; the collector strips the real key from its own environment before spawning any child process.
 
-Before forwarding a request, the broker enforces route, model, content-block, and concurrency checks (blocking server-side web search, fetch, and computer-use tools) and reserves worst-case dollar cost against hard per-run spend and request caps. It logs every allowed and denied request on the host, closing ~smolvm~'s lack of built-in egress logging, and fails closed on timeouts, connection-slot exhaustion, or cap breaches.
+Before forwarding a request, the broker checks the route, model, content blocks, and concurrency, and blocks server-side web search, fetch, and computer-use tools. It reserves the worst-case dollar cost against hard per-run spend and request caps. Because ~smolvm~ has no built-in egress logging, the broker logs every allowed and denied request on the host. It fails closed if a request times out, connection slots run out, or a cap is breached.
 
 *** Per-run escape preflight and hostile synthetic proof
 
@@ -148,7 +148,7 @@ Every VM stage runs a preflight probe streamed into the guest before any scan VM
 
 Any failed, missing, or duplicate check aborts the job.
 
-Before running Deepsec on a single real file, we added a hostile synthetic stage that runs the real pinned Deepsec binary in the microVM against a synthetic target planted with a throwing config, a ~.env~ redirect, a ~SessionStart~ hook, a hostile MCP command, and an adversarial ~AGENTS.md~. A stub Anthropic endpoint scripts a forbidden ~bash~ tool call and an out-of-root ~/etc/passwd~ read; the host asserts both are refused and that zero ~/etc/passwd~ bytes appear in any outbound request.
+Before running Deepsec on a single real file, we tested the real pinned binary against a hostile synthetic target inside the microVM. We planted a config that throws, a ~.env~ redirect, a ~SessionStart~ hook, a hostile MCP command, and an adversarial ~AGENTS.md~. A stub Anthropic endpoint scripts two forbidden actions: a ~bash~ tool call and a read of ~/etc/passwd~ outside the target root. The host checks that both are refused and that no ~/etc/passwd~ bytes appear in any outbound request.
 
 *** Zero-plaintext CMS-encrypted immutable archive
 
@@ -156,25 +156,23 @@ Raw reports, model transcripts, egress logs, preflight summaries, and Candidate 
 
 The collector ingests report bytes only after confirming the scan VM has been deleted. It bundles the bounded outputs and seals them with OpenSSL into a DER CMS (~pkcs7~) envelope encrypted to a pinned public certificate whose private key lives off CI. Even failed runs seal failure evidence rather than dropping logs or inventing empty clean reports.
 
-A separate GitHub-hosted publisher job assumes a write-only OIDC role, refuses synthetic bundles before authenticating to AWS, checks that the bucket remains private, versioned, SSE-S3 encrypted, and bucket-owner enforced, and uploads three objects (ciphertext, SHA-256 checksum, and integrity manifest last) with ~If-None-Match: *~ so an attempt can never be overwritten.
+A separate GitHub-hosted publisher job rejects synthetic bundles before authenticating to AWS. It assumes a write-only OIDC role and checks that the bucket remains private, versioned, SSE-S3 encrypted, and bucket-owner enforced. Then it uploads three objects: ciphertext, SHA-256 checksum, and integrity manifest last. Each upload uses ~If-None-Match: *~ so an attempt can never be overwritten. A CI and pre-commit guard also fails the build if anyone tries to commit raw findings data into Git.
 
-Both the hostile synthetic stage and a bounded one-file live pilot have now run end to end on EC2 and archived clean, zero-plaintext bundles to S3.
+Both the hostile synthetic stage and a bounded one-file live pilot have run end to end on EC2 and archived clean, zero-plaintext bundles to S3. We have also generalized the Deepsec runner beyond a single file to a declarative allowlist of our repositories with multi-file snapshots, per-repo spend and byte bounds, and per-repo S3 archive prefixes.
 
 *** Shared monthly budget ledger
 
 Per-run broker caps stop one runaway scan. They do not stop several scanners or parallel jobs from burning through a shared monthly allowance.
 
-We designed a shared admission ledger backed by one canonical, versioned S3 JSON object, serialized across hosts and scanners with S3 conditional ~PutObject~ (~IfMatch~) compare-and-swap. All amounts are integer micro-USD checked against a fixed monthly UTC cap.
+The shared admission ledger lives in one canonical, versioned JSON object in S3. Hosts and scanners serialize updates with conditional ~PutObject~ (~IfMatch~) compare-and-swap. We track amounts in integer micro-USD and check them against a fixed monthly UTC cap.
 
-Before allocating a billable runner, a controller reserves the full inference ceiling plus a conservative worst-case runner cost for the entire allocation lifetime. Execution splits into two one-use atomic claims (~runner~, then ~broker~) so retries or lost acknowledgements never re-grant authority or double-spend. There are no refunds, releases, or TTLs: failed, canceled, timed-out, and crashed runs keep their full reservation. Deliberately leaving headroom unused is safer than guessing spend after a crash.
+Before allocating a billable runner, the controller reserves the full inference ceiling plus a conservative worst-case runner cost for the runner's entire allocation lifetime. Execution requires two atomic claims, each usable once: ~runner~, then ~broker~. We scrub AWS and OIDC variables before starting the broker, and retries or lost acknowledgements cannot grant authority again or spend the same reservation twice. There are no refunds, releases, or TTLs: failed, canceled, timed-out, and crashed runs keep their full reservation. Deliberately leaving headroom unused is safer than guessing spend after a crash.
 
-We implemented the ledger and its read-only publication verifier and tested them against an in-process CAS server. We still need to create the live canonical S3 object and connect every scanner to it.
+We bootstrapped the live ledger on S3 with ~If-None-Match: *~ and connected it to our security-scan workflows. It uses separate OIDC writer and read-only verification roles, and we removed the old per-workflow spend bypass.
 
-** Working towards: end-to-end verification across all our repositories
+** Turning candidates into verified verdicts
 
 Even when Deepsec or Claude's audit skill labels a finding ~confirmed~ or ~true-positive~, our adapters keep its verification status as unverified. Filing raw scanner output floods teams with false positives and teaches engineers to ignore security alerts.
-
-The full pipeline we are wiring across all our repositories turns raw candidates from any scanner into evidence-backed verdicts:
 
 #+begin_example
 Candidate v1  (GLM · Claude skill · Codex Security · Deepsec)
@@ -198,25 +196,31 @@ Verdict v1               confirmed | refuted | refuted-static |
 
 *** Clustering and alert linking
 
-Before verifying anything, we cluster Candidate v1 records deterministically by repository, primary file, enclosing symbol, and a coarse weakness family. Line numbers are left out because they drift between weekly commits, and coarse families group neighboring CWEs (like CWE-306 and CWE-862) that different models label inconsistently.
+We cluster Candidate v1 records deterministically by repository, primary file, enclosing symbol, and a coarse weakness family. Line numbers are left out because they drift between weekly commits, and coarse families group neighboring CWEs (like CWE-306 and CWE-862) that different models label inconsistently.
 
 Each cluster keeps every scanner that found it so we can score scanners against each other over time. The same pass links clusters to existing code-scanning alerts, dependency alerts, and open security tickets instead of filing duplicates.
 
 *** Static verifier
 
-The static verifier is host-driven and gives the model no shell, using the same ~network=none~ read-only container boundary we built for GLM. It checks the claimed flow against the pinned source snapshot to see if an existing middleware, guard, or validation layer already blocks it. It either refutes the cluster statically (~refuted-static~ with a cited control) or marks it ~needs-dynamic~ with a concrete PoC plan.
+The static verifier is host-driven and gives the model no shell, using the same ~network=none~ read-only container boundary we built for GLM. It checks the claimed flow against the pinned source snapshot to see if an existing middleware, guard, or validation layer already blocks it.
+
+The verifier refuses to judge a candidate with the same model family that produced it. We use Anthropic by default and GLM-5.3 for candidates from Claude or during upstream outages. If the budget runs out, verification fails closed as ~inconclusive~; it never switches providers to keep going. Even one denied egress request blocks downstream auto-filing until a human checks the sealed egress log. If the verifier finds a control that blocks the path, it returns ~refuted-static~ with a citation hashed by the host. Otherwise it returns ~needs-dynamic~ with a concrete PoC plan.
 
 *** T1: dynamic PoC against a throwaway Compose stack
 
-For ~needs-dynamic~ clusters, a larger nested-virt runner boots one ~smolvm~ microVM per candidate cluster. The host pulls pre-built CI service images for the exact scanned commit and hands them to the guest over a read-only mount to ~docker load~, so the guest never holds registry credentials and never builds target code with network access.
+For ~needs-dynamic~ clusters, a larger nested-virt runner boots one ~smolvm~ microVM per candidate cluster. The host pulls pre-built CI service images for the exact scanned commit from ECR, checks their digests and commit labels, and hands them to the guest over a read-only mount to ~docker load~. The guest never holds registry credentials and never builds target code with network access.
 
-Inside the VM, the Compose stack runs on an ~internal: true~ Docker network seeded with synthetic tenants and fake third-party credentials. Because the network is internal, the application stack cannot reach the host gateway or the model proxy. The agent writes an acceptance-style PoC and executes it in a capability-dropped container attached only to that stack network.
+Inside the VM, the Compose stack runs on an ~internal: true~ Docker network seeded with synthetic tenants and fake third-party credentials, cut off from the host gateway and the model proxy. Guest ~dockerd~ listens on a root-only socket unreachable by the unprivileged agent user, and execution runs in three phases:
+
+1. *Bootstrap (root):* loads the staged images and brings up the internal Compose stack.
+2. *Agent (unprivileged):* writes an acceptance-style PoC and a proposed verdict, using ~audit-sandbox~ for offline checks.
+3. *Verify (root):* after the agent exits, kills any remaining agent processes, runs the PoC inside a read-only, capability-dropped container on the internal stack network, and prints a one-time token-bound receipt straight to trusted stdout. Guest-authored receipt files are ignored.
 
 *** T2: brokered verification against staging
 
-Some bugs only appear with real cross-service wiring or cloud-backed auth flows a throwaway Compose stack cannot reproduce. T2 runs only with explicit human approval against a dedicated scanner tenant in staging, never production.
+Some bugs only appear with real cross-service wiring or cloud-backed auth flows a throwaway Compose stack cannot reproduce. T2 (currently in review) runs only with explicit human approval against a dedicated scanner tenant in staging, never production.
 
-The microVM still has no direct route to staging. Every HTTP call goes through a host-side T2 broker that enforces a staging hostname allowlist, injects the tenant-scoped credential on the host, splits read-only and mutating calls under a strict mutating quota, enforces rate limits and a kill switch, and logs redacted requests and responses.
+The microVM still has no direct route to staging. Every HTTP call goes through a host-side T2 broker that enforces a staging hostname allowlist, refuses redirects and destructive ~DELETE~ or admin paths, and injects the tenant-scoped credential on the host. It scrubs any echoed credentials before returning responses, splits read-only and mutating calls under a strict mutating quota (flagging any mutating cluster for human review), enforces rate limits and a kill switch, and logs redacted traffic. Guest-cited request IDs are checked against those host broker logs so HTTP evidence cannot be forged.
 
 *** Verdict v1
 
@@ -234,6 +238,8 @@ Each tier binds to one target environment: static to a source snapshot, T1 to an
 
 ** Where this leaves us
 
-What runs today: nested-virt EC2 runners, ~smolvm~ under ~scanvm~ with ~isolate-host.sh~, per-run escape preflight, the in-process TLS broker with fail-closed caps, zero-plaintext CMS archiving to immutable S3, and our first end-to-end Deepsec runs through the full stack.
+The scan infrastructure is built and merged: nested-virt EC2 runners, digest-pinned ECR guest images, ~smolvm~ running as ~scanvm~ with ~isolate-host.sh~, per-run escape preflight, and the in-process TLS broker.
 
-What is left: multi-repo Deepsec snapshots, live cutover to the shared monthly S3 budget ledger, candidate clustering and Codex Security imports alongside Deepsec, and connecting the static, T1, and T2 verifiers across all our repositories.
+Zero-plaintext CMS archiving, the findings-data commit guard, and the shared monthly S3 budget ledger are merged too, and the ledger is live. Multi-repo Deepsec target support, Codex Security import, deterministic clustering and alert linking, the host-driven static verifier, and the T1 dynamic PoC verifier are all merged as well.
+
+T2's brokered staging verifier is in review. We still need to verify 30-day archive lifecycle retention, run the supervised escape probe on the pinned image, and turn on the full multi-repo Deepsec and verification loop end to end.
