@@ -4,7 +4,7 @@
 #+TAGS[]: ai tools rust
 #+CATEGORIES[]: tech
 
-I run a lot of agents at once under [[/coordinating-many-agents-with-quartermaster/][Quartermaster]]: a coordinator, a desk session I talk to, and many parallel workers, spread across Claude Code, Codex and pi. They all want the same two things. My signed-in browser, and the same remote MCP servers.
+I run a lot of agents at once under [[/coordinating-many-agents-with-quartermaster/][Quartermaster]]: a coordinator, a chat session I talk to, and many parallel workers, spread across Claude Code, Codex and pi. They all want the same two things. My signed-in browser, and the same remote MCP servers.
 
 One agent sharing those is fine. A dozen is not. Every new DevTools connection asks me to approve remote debugging again. Every agent CLI runs its own OAuth flow for every MCP server, so I log in over and over. And when a server rotates refresh tokens, the clients race each other: one spends the refresh token, the next presents the now-dead one, gets ~invalid_grant~, and asks me to log in again.
 
