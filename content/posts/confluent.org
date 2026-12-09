@@ -94,9 +94,11 @@ On the way home, we heard the Costa Smeralda was being held in Italy over a susp
 
 I was home for a few hours, then flew to Cancún the next morning for a week in Tulum. We watched the Super Bowl there on February 2. That week, the Diamond Princess was quarantined in Japan. I landed back in Toronto after midnight. Pearson was in full hazmat mode.
 
-In May 2020 Confluent published "Apache Kafka Needs No Keeper," and announced the work to remove ZooKeeper. An internal newsletter ran it as "Goodbye Zookeeper---in progress." In January 2017 Jay had DM'd me they had "similar plans." Jocko was a side project by a man in Toronto who thought he could do better. At Kafka's scale, he could not. On ZooKeeper, he was right. That got me the job.
+In May 2020 Confluent published "Apache Kafka Needs No Keeper," and announced the work to remove ZooKeeper. An internal newsletter ran it as "Goodbye Zookeeper---in progress." In January 2017 Jay had DM'd me they had "similar plans." Jocko was a side project by a man in Toronto who thought he could do better. At Kafka's scale, he could not. On ZooKeeper, he was right. That got me the job. Later I was involved in core Kafka redesigns for built-in consensus and self-balancing partition assignment.
 
 Confluent priced the IPO at $36 on June 23, 2021, above the range. CFLT traded on Nasdaq the next day and closed at $45.02. Jay's email the night before said: "It's our great shared honor for all of us to be part of the team that helped create a public company."
+
+Confluent Cloud grew from one customer in June 2017 to over 30,000 managed Kafka clusters moving trillions of messages a day across AWS, GCP, and Azure. More than 40% of the Fortune 500 used Confluent, including all ten of the largest U.S. banks and nine of the ten largest U.S. insurance companies.
 
 On November 1, I resigned in two sentences. "Please accept this letter as formal notification that I am resigning from my position with Confluent. My last day will be November 22."
 
