@@ -1,0 +1,106 @@
+#+TITLE: deeprel: deterministic chaos testing for infrastructure
+#+DATE: 2026-12-14
+#+DRAFT: false
+#+TAGS[]: ai tools go reliability
+#+CATEGORIES[]: tech
+
+I wanted a custom harness to test infrastructure reliability and resiliency at its limits, the way [[https://github.com/vercel-labs/deepsec][Deepsec]] hunts for security bugs and [[https://github.com/davebcn87/pi-autoresearch][pi-autoresearch]] grinds down a benchmark (which I used to [[/pi-autoresearch-took-our-pulumi-preview-from-minutes-to-seconds/][cut a Pulumi preview from minutes to seconds]]).
+
+Unit tests miss the failures that break real systems. A broker gets killed with ~SIGKILL~ mid-write. A TCP socket snaps right after the server commits and before the response comes back. A bit flips in a closed log segment on disk. A database advisory unlock fails and hands a still-locked connection back to the pool. An upstream API returns a ~302~ and turns a ~DELETE~ into a ~GET~.
+
+Static analysis and LLMs can point at suspicious code, but guesses with no proof get ignored.
+
+So I wrote [[https://github.com/travisjeffery/deeprel][deeprel]], a standalone, zero-dependency Go harness that tests infrastructure under deterministic chaos and shrinks every confirmed failure into a minimal, replayable regression test.
+
+** How it works
+
+The core rule in ~deeprel~ is a hard split between probabilistic search and deterministic proof. Static analyzers or models may propose where a system might break, and propose patches, but they never render a verdict. Every confirmation, shrink step, and keep-or-revert decision comes from a deterministic binary oracle running isolated subprocesses offline with zero network egress.
+
+It runs in three stages:
+
+1. *Discovery (~deeprel scan~).* A polyglot static mapper inspects Go ASTs, Rust, JS/TS, systemd units, and config files, with an optional pluggable scanner. Skipping generated Go files by default cut scan noise on a 700-file Go control plane by 67.9% (137 candidates down to 44 across 1,403 files, with zero truncation).
+2. *Verification, shrinking, and replay (~init-target~, ~verify~, ~shrink~, ~replay~).* ~deeprel~ runs real binaries or test suites across five adapters (~cli~, ~http~, ~go-test~, ~rust-test~, and multi-node ~cluster~) in scrubbed per-run sandboxes and injects real faults:
+   - *L4 TCP chaos:* a loopback proxy supporting ~isolate_node~, ~block_pair~ (severing active sockets immediately), ~drop_next_conn~, ~delay~, and ~heal_all~.
+   - *Process and disk faults:* ~SIGKILL~ plus restart, failpoints, ~truncate~, ~partial_write~, binary ~bitflip~ and ~overwrite~, broken pipes, stale sockets and lockfiles, and bounded timeouts.
+   - *Go service faults (~faulttest~):* stdlib helpers for HTTP ~302~ and ~307~ redirects (with a local sink capturing leaked headers and bodies), mid-body TCP drops (~http_body_drop~), timeouts, SQL errors and lock timeouts, and context cancellation (~ctx_cancel~, ~ctx_deadline~).
+3. *Opt-in hardening (~deeprel fix~).* A bounded loop on an isolated workspace copy. A pluggable fixer proposes patches; a patch stays only if the test suite and every confirmed cassette pass (~exit 0~), and reverts byte-for-byte otherwise.
+
+The oracle fails closed: ~exit 0~ is pass or refuted, ~exit 1~ is a confirmed invariant violation, ~exit 2~ is a pre-oracle crash, usage error, or sandbox failure (never counted as confirmed), and ~exit 3~ is inconclusive (for example, the required fault never fired).
+
+When a schedule confirms a failure, ~deeprel shrink~ delta-debugs both steps and arguments down to a 1-minimal replayable Schema 1 cassette. Here is a real shrunk cassette from ~jocko~ catching an isolated partition leader accepting split-brain writes (7 steps shrunk to 4):
+
+#+begin_src json
+{
+  "schema": 1,
+  "steps": [
+    { "op": "start_cluster", "value": "3" },
+    { "op": "create_topic", "key": "fence-p", "value": "1:3" },
+    { "op": "isolate_part_leader", "key": "fence-p" },
+    { "op": "probe_stale_leader_produce", "key": "fence-p" }
+  ]
+}
+#+end_src
+
+~deeprel replay --emit-test~ turns a cassette into a standalone Go or Rust regression test. Once the fix lands, replaying the frozen cassette flips from ~exit 1~ (confirmed) to ~exit 0~ (refuted).
+
+** Case studies and results
+
+I ran ~deeprel~ offline against three real systems: [[https://github.com/travisjeffery/jocko][jocko]] (my Rust distributed Kafka and OpenRaft broker) and two anonymized production Go services (an IaC, Kubernetes, and DR control plane, and a just-in-time access-control service). Across all three, ~deeprel~ deterministically proved 87 bugs backed by 86 shrunk Schema 1 cassettes. In the latest chaos and fault-injection passes alone, 50 new 1-minimal cassettes reproduced 150 of 150 consecutive times offline.
+
+| Target | Confirmed bugs | Shrunk cassettes | Fixed and replay status |
+|------------------------------------+----------------------+------------------+--------------------------------------------------|
+| ~jocko~ (Rust Kafka / Raft broker) | 21 + 11 new (P0/P1) | 32 + 12 new | 21 fixed (~#206~, ~#207~); 12 new 36/36 replays |
+| IaC / K8s / DR control plane (Go) | 25 + 16 new (P1/P2) | 4 + 24 new | 4 P0s fixed and refuted; 24 new 72/72 replays |
+| JIT access-control service (Go) | 14 (1 P0, 8 P1, 5 P2) | 14 | 42/42 consecutive replays |
+
+*** jocko: a Rust Kafka and Raft broker
+
+In the first two hardening passes against [[https://github.com/travisjeffery/jocko][jocko]], ~deeprel~ proved 21 bugs across WAL storage, Raft persistence, leader fencing, replication, and coordinators. All 21 were captured in 32 shrunk cassettes, fixed in [[https://github.com/travisjeffery/jocko/pull/206][jocko#206]] and [[https://github.com/travisjeffery/jocko/pull/207][jocko#207]], and verified to flip from ~exit 1~ to ~exit 0~ alongside 32 new Rust regression tests.
+
+After adding the 3-broker ~cluster~ adapter, L4 TCP chaos proxy, ~rust-test~ runner, and binary disk faults (~bitflip~ and ~overwrite~), a follow-up pass on the hardened broker uncovered 11 new bugs (5 P0 and 6 P1) across 12 1-minimal cassettes (36/36 consecutive replays). Highlights from the [[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/jocko.md][jocko case study]]:
+
+- *Uncommitted records leaked on restart (P0).* ~PartitionLog::open~ initialized ~high_watermark = leo~. Blocking replication (~block_pair~) failed an ~acks=-1~ produce; ~sigkill_node~ plus restart jumped the high watermark forward and exposed the unreplicated record to consumers.
+- *Transaction LSO deadlock on failover (P0).* ~EndTxn~ marked transactions ~CompleteCommit~ before control markers replicated to ISR. Killing the leader left ~last_stable_offset~ frozen forever for ~read_committed~ consumers.
+- *Unfenced zombies, compaction loss, and truncation leaks (P0).* Transaction timeouts aborted without bumping ~producer_epoch~, leaving stalled producers unfenced. Log compaction ignored aborted writes and deleted committed keys they superseded, and ~truncate_to~ persisted stale ~producer-state.json~ snapshots that leaked aborted data across restarts.
+- *Disk corruption log hole plus false ACK, KIP-848 dual ownership, and livelock (P1).* A closed-segment ~bitflip~ or ~overwrite~ made ~Segment::open~ silently truncate committed offsets while stale ~producer-state.json~ returned a false idempotent ACK on retry. Dropping one connection (~drop_next_conn~) during KIP-848 rebalance gave two consumers the same partition, leader ~DeleteRecords~ during a partition wedged followers in an ~OFFSET_OUT_OF_RANGE~ livelock, and unclean ~ElectLeaders~ left ~leader~ outside ~isr~.
+
+*** An IaC, Kubernetes, and DR control plane (anonymized)
+
+The second target is a production Go control plane managing multi-region Pulumi stacks, Kubernetes and Helm/OCI delivery, cloud secrets, and DR orchestration, audited offline with zero live credentials or network egress ([[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/iac-control-plane.md][full case study]]).
+
+Round 1 proved 25 bugs (4 P0, 12 P1, 9 P2) across 12 packages plus 4 1-minimal cassettes, keeping 8 unconfirmed static suspects separate until reproduced. All 4 P0s were fixed and refuted by cassette replay (~exit 1~ to ~exit 0~): direct saved-plan applies bypassed expiry checks and advisory locks, lease wait timeouts and cancellations triggered a break-glass bypass of active exclusive release locks, a secrets replication validator discarded ~missingRegions~, and a trailing backslash in a dotted config key killed the server via ~zap.L().Fatal~.
+
+Round 2 ran after those fixes landed using Go ~faulttest~ and the L4 TCP chaos proxy, proving 16 new bugs (11 P1 and 5 P2, including 5 of Round 1's 8 suspects) across 24 1-minimal cassettes (72/72 replays plus 23/23 standalone ~-race~ runs with zero data races):
+
+- *PostgreSQL session advisory lock leaks.* Unlock errors on a pinned ~*sql.Conn~ were ignored before returning the connection to ~sql.DB~ without ~driver.ErrBadConn~, wedging DR promotions and secret mutations until restart.
+- *HTTP ~302~ and ~307~ redirect traps.* Internal clients omitted ~CheckRedirect~. On ~302~, ~POST~, ~PATCH~, and ~DELETE~ downgraded to ~GET~ and returned silent success (claiming leases released, feature-flag segments synced, or stack grants revoked when nothing ran); on ~307~, clients replayed bearer lease tokens and tenant payloads cross-host.
+- *Duplicate non-idempotent ~POST~ replay under L4 TCP chaos.* Severing the active loopback socket (~block_pair~ then ~heal_all~) right after a provision committed caused the CLI's ~retryablehttp~ client to replay ~POST~ with no ~Idempotency-Key~, creating a duplicate provision (shrunk from 9 steps to 5).
+- *Canceled-context rollbacks and fail-open gates.* Deployment and cloud-secret rollbacks reused the already-canceled caller ~ctx~, skipping cleanup. Round 2 also proved an additions-only CI preview gate returning ~"true"~ when zero stacks were classified and an untracked DR readiness goroutine racing shutdown and ~db.Close()~.
+
+*** A JIT access-control service (anonymized)
+
+The third target is a production Go just-in-time access-control service backed by PostgreSQL, external identity and directory providers, and Kubernetes ([[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/jit-access-service.md][full case study]]). Using Go ~faulttest~ (with real local PostgreSQL) and the L4 TCP chaos proxy confirmed 14 bugs (1 P0, 8 P1, 5 P2) across 14 1-minimal cassettes (42/42 consecutive replays):
+
+- *Emergency revoke reporting false success (P0).* The admin CLI decoded removed legacy JSON fields and exited ~0~ saying access was revoked while live production access stayed active via a covering grant (~still_covered~). Mocked unit tests hid the drift.
+- *Zombie access up to 24 hours on failed rollback (P1).* When a 4-second transient HTTP drop exhausted bundle rollback retries, both expiry and cleanup reconcilers skipped the grant and open-access queries hid it for up to 24 hours. Shrinking proved ~count: 4~ was the exact 1-minimal boundary against real PostgreSQL.
+- *Empty directory listing wiping group members (P1).* An empty directory response (or a ~302~ returning empty JSON) caused the group syncer to remove 100% of non-owner members from managed groups.
+- *Unbounded L4 TCP stall hanging sync (P1).* With ~client.Timeout = 0~ and no per-tick deadline, response-side L4 TCP ~delay~ hung sync past 3x its interval. Shrinking cut the cassette from 6 steps to 3, automatically dropping request-side delay.
+- *Missing ~CheckRedirect~ across four privileged clients and a recovery deadlock (P1).* Kubernetes ~TokenReview~, internal MCP, database role, and RBAC ConfigMap clients followed redirects, leaking caller JWTs and identity headers, downgrading HTTPS to HTTP, and returning silent success on unapplied revocations. Separately, a single SQL lock timeout while marking a grant complete locked requesters out with HTTP ~502~ for up to 24 hours on every retry.
+
+** What it taught me
+
+*Make the oracle refuse ambiguity.* Early on, ~deeprel shrink~ could delete setup and fault steps and keep a vacuous 1-step failure on an empty directory. Checking ~require_fault_triggered~ before ~confirmed~ and treating pre-fault crashes as ~exit 2~ turned the shrinker into an honesty check on the tests themselves, exposing weak assertions and proving exact retry boundaries like ~count: 4~.
+
+*Offline deterministic chaos beats staging chaos.* Every one of those 87 bugs reproduced locally in milliseconds to seconds with zero cloud credentials, zero network egress, and zero risk to production. Once a bug shrinks to a 1-to-7-step Schema 1 JSON file, you can replay it in CI and watch it flip from ~exit 1~ to ~exit 0~.
+
+*Real services fail in the boring glue.* ~jocko~ had deep consensus and storage bugs. Across the Go control planes, though, the biggest recurring culprits were mundane: ~&http.Client{}~ without ~CheckRedirect~, canceled caller contexts reused for rollback, ignored ~pg_advisory_unlock~ errors returning locked connections to ~sql.DB~, and CLI/server JSON drift hidden behind mocks.
+
+** Try it
+
+~deeprel~ is MIT licensed and uses only the Go standard library (Go 1.24+, zero external dependencies). The code is at [[https://github.com/travisjeffery/deeprel][travisjeffery/deeprel]], and all three write-ups are in [[https://github.com/travisjeffery/deeprel/tree/main/docs/case-studies][docs/case-studies]] ([[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/jocko.md][jocko.md]], [[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/iac-control-plane.md][iac-control-plane.md]], and [[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/jit-access-service.md][jit-access-service.md]]).
+
+#+begin_src sh
+git clone https://github.com/travisjeffery/deeprel && cd deeprel
+go build -o deeprel ./cmd/deeprel
+./deeprel init-target --repo /path/to/your/repo --kind auto
+#+end_src
