@@ -99,7 +99,14 @@ The third target is a production Go just-in-time access-control service backed b
 
 ~deeprel~ is MIT licensed and uses only the Go standard library (Go 1.24+, zero external dependencies). The code is at [[https://github.com/travisjeffery/deeprel][travisjeffery/deeprel]], and all three write-ups are in [[https://github.com/travisjeffery/deeprel/tree/main/docs/case-studies][docs/case-studies]] ([[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/jocko.md][jocko.md]], [[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/iac-control-plane.md][iac-control-plane.md]], and [[https://github.com/travisjeffery/deeprel/blob/main/docs/case-studies/jit-access-service.md][jit-access-service.md]]).
 
+Prebuilt binaries for Linux and macOS (~amd64~ and ~arm64~) are on [[https://github.com/travisjeffery/deeprel/releases/latest][GitHub Releases]]. You can also install with ~go install~ or build from source:
+
 #+begin_src sh
+# Install with Go
+go install github.com/travisjeffery/deeprel/cmd/deeprel@latest
+deeprel init-target --repo /path/to/your/repo --kind auto
+
+# Or build from source
 git clone https://github.com/travisjeffery/deeprel && cd deeprel
 go build -o deeprel ./cmd/deeprel
 ./deeprel init-target --repo /path/to/your/repo --kind auto
